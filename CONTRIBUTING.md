@@ -185,16 +185,23 @@ An audit failure is not necessarily a functional regression: the advisory
 database can change even when the lockfile does not. Inspect the failed step
 and use `npm ls <package> --all` to trace the affected dependency. Keep the
 high-severity gate and include development dependencies; Wrangler's local
-server and deployment tooling still need security updates.
+server and deployment tooling still need security updates. Prefer updating the
+parent dependency. If upstream still pins a vulnerable version, use a scoped
+override within the same major version rather than `npm audit fix --force`,
+which can downgrade the parent across major versions.
 
 Review `package.json` overrides when updating dependencies. They are temporary
 workarounds for upstream pins, not permanent exemptions from updates. The
 Undici override stays within major version 7 and requires at least 7.29.1;
-remove it when Miniflare's own dependency resolves to a patched compatible
-version. Ranges allow compatible updates, but `npm ci` still installs exactly
-what is in `package-lock.json`. After changing an override, regenerate the
-lockfile with `npm install --package-lock-only --ignore-scripts`, run `npm ci`
-and `npm run ci`, and commit both dependency files together.
+the `ws` override only applies when Miniflare's requirement overlaps the
+affected 8.x range ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)).
+It requires at least 8.23.0 within major version 8 and does not override an
+upstream requirement for a patched release or a later major.
+Remove each override when Miniflare's own dependency resolves to a patched
+compatible version. Ranges allow compatible updates, but `npm ci` still
+installs exactly what is in `package-lock.json`. After changing an override,
+regenerate the lockfile with `npm install --package-lock-only --ignore-scripts`,
+run `npm ci` and `npm run ci`, and commit both dependency files together.
 
 Include `AD: true` and `AD: false` resolver fixtures for DNSSEC changes. Use
 Node mock timers for timeout tests and streaming bodies for size-limit tests.
