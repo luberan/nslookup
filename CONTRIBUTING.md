@@ -28,7 +28,7 @@ Clone the repository, install dev dependencies, and start the worker locally:
 ```bash
 git clone https://github.com/luberan/nslookup.git
 cd nslookup
-npm install
+npm ci
 npx playwright install chromium
 npm test
 npm run dev
@@ -190,18 +190,11 @@ parent dependency. If upstream still pins a vulnerable version, use a scoped
 override within the same major version rather than `npm audit fix --force`,
 which can downgrade the parent across major versions.
 
-Review `package.json` overrides when updating dependencies. They are temporary
-workarounds for upstream pins, not permanent exemptions from updates. The
-Undici override stays within major version 7 and requires at least 7.29.1;
-the `ws` override only applies when Miniflare's requirement overlaps the
-affected 8.x range ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)).
-It requires at least 8.23.0 within major version 8 and does not override an
-upstream requirement for a patched release or a later major.
-Remove each override when Miniflare's own dependency resolves to a patched
-compatible version. Ranges allow compatible updates, but `npm ci` still
-installs exactly what is in `package-lock.json`. After changing an override,
-regenerate the lockfile with `npm install --package-lock-only --ignore-scripts`,
-run `npm ci` and `npm run ci`, and commit both dependency files together.
+Remove temporary overrides once upstream dependencies include the fix.
+A global override can force a newer release of Wrangler to load an incompatible
+major version. After changing dependencies, regenerate the lockfile with
+`npm install --package-lock-only --ignore-scripts`, run `npm ci` and
+`npm run ci`, and commit both dependency files together.
 
 Include `AD: true` and `AD: false` resolver fixtures for DNSSEC changes. Use
 Node mock timers for timeout tests and streaming bodies for size-limit tests.
@@ -230,22 +223,24 @@ Dependabot checks npm and GitHub Actions weekly. Minor and patch version
 updates to the development dependencies `@playwright/test` and `wrangler` are
 grouped into one npm pull request. Major updates remain separate.
 
-The Dependabot auto-merge workflow enables squash auto-merge only when every
-reported update is a minor or patch update to one of these two direct npm
-development dependencies in the repository root. It requires exactly one
-verified Dependabot commit at the current PR head and only enables auto-merge
-for non-draft pull requests from branches in this repository targeting the
-default branch. On PR updates, it revokes any previous auto-merge decision
-before validating again, including when commits are added, the base branch
-changes, or the PR becomes a draft. Eligible security updates can also
-auto-merge. Major updates, other dependencies, GitHub Actions updates, and
-PRs with additional commits remain manual.
+The Dependabot auto-merge workflow runs after successful pull request CI
+using `workflow_run`. The privileged job checks out its verification script
+from the default branch at `github.sha`. Never use the pull request head
+for this checkout, install project packages, restore caches, run PR code,
+or consume CI artifacts in this job.
 
-The workflow uses `pull_request_target` for write permissions but never checks
-out or executes pull request code. Keep that separation when changing it.
-Auto-merge does not bypass the required `test` and `Dependency audit` checks or
-the up-to-date branch requirement. Cloudflare Workers Builds deploys changes
-after they reach `main`; no separate deployment workflow is needed here.
+The script looks up the current, open, non-draft Dependabot PR from this
+repository. It verifies a single signed Dependabot commit on top of the
+current default branch, matching the CI head. Only modifications to both root
+npm files qualify. Comparing the manifests must show only stable same-major
+patch or minor increases to the two allowed caret ranges. Lockfile-only
+changes, new dependencies, and Actions updates require manual review.
+
+The merge request specifies squash and the tested head SHA. It leaves no
+pending authorization for later commits. The repository enforces the required
+`test` and `Dependency audit` checks and the up-to-date branch requirement.
+After a skipped or blocked merge, review the PR manually or rerun CI for the
+updated Dependabot branch. Cloudflare Workers Builds deploys from `main`.
 
 ## License
 

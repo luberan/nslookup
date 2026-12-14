@@ -23,6 +23,10 @@ async function lookup(name = "example.com", selectors = null) {
   return { response, body: await response.json() };
 }
 
+function nxdomain(name) {
+  return Object.fromEntries(["NS", "A", "AAAA", "MX", "TXT"].map(type => [name + "|" + type, 3]));
+}
+
 function createFetch({ answers = {}, statuses = {}, authenticated = {}, policy = null } = {}) {
   const calls = [];
   const fetchImpl = async (input, init = {}) => {
@@ -85,6 +89,9 @@ test("domain input rejects URL syntax and keeps IDN conversion", async () => {
       "claimed.example@actual.example",
       "example.com/path",
       "example.com:443",
+      "example.com\u0000",
+      " example.com",
+      "example.com ",
       "%65xample.com",
       "127.0.0.1",
       "[::1]",
@@ -189,7 +196,7 @@ test("resolver failures are distinct from missing records", async () => {
     const { response, body } = await lookup();
     assert.equal(response.status, 502);
     assert.equal(body.error, "DNS resolver lookup failed.");
-    assert.equal(body.details.ns, "resolver unavailable");
+    assert.equal(body.details.ns, "DoH NS fetch or decoding failed");
   });
 
   const fetchImpl = createFetch({
@@ -938,7 +945,7 @@ test("DMARC Tree Walk never exceeds eight DNS queries", async () => {
 
 test("DMARC np policy takes precedence for an NXDOMAIN author domain", async () => {
   const fetchImpl = createFetch({
-    statuses: { "missing.example.com|NS": 3 },
+    statuses: nxdomain("missing.example.com"),
     answers: {
       "_dmarc.example.com|TXT": [{
         type: 16,
@@ -1052,7 +1059,7 @@ test("UI retains inherited DMARC for NXDOMAIN and distinguishes dangling aliases
   const ui = await createUi();
   for (const alias of [false, true]) {
     await withFetch(createFetch({
-      statuses: { "mail.example.com|NS": 3 },
+      statuses: alias ? { "mail.example.com|NS": 3 } : nxdomain("mail.example.com"),
       answers: {
         "mail.example.com|NS": alias
           ? [{ name: "mail.example.com", type: 5, TTL: 60, data: "missing.example.net." }] : [],
@@ -1190,4 +1197,179 @@ test("CSP pins the UI blocks and scopes Cloudflare detection to a fresh nonce an
 
   const styleHash = createHash("sha256").update(extractInlineBlock(html, "style")).digest("base64");
   assert.ok(csp.includes(`style-src 'sha256-${styleHash}';`));
+});
+
+test("DoH limits both declared and streamed body size and does not follow redirects", async () => {
+  for (const declared of [true, false]) {
+    let cancelled = 0;
+    await withFetch(async (_, init) => {
+      assert.equal(init.redirect, "manual");
+      const stream = new ReadableStream({
+        pull(controller) { controller.enqueue(new Uint8Array(64 * 1024)); },
+        cancel() { cancelled++; },
+      });
+      return new Response(stream, { headers: declared ? { "content-length": "524289" } : {} });
+    }, async () => {
+      const { response, body } = await lookup();
+      assert.equal(response.status, 502);
+      assert.match(body.details.ns, /too large/);
+      assert.equal(cancelled, 5);
+    });
+  }
+  await withFetch(async () => Response.redirect("https://redirect.invalid/"), async () => {
+    const { body } = await lookup();
+    assert.equal(body.details.mx, "DoH MX HTTP 302");
+  });
+});
+
+test("inconsistent questions, conflicting aliases and NXDOMAIN answers cannot supply SPF", async () => {
+  const txt = { type: 16, name: "example.com", TTL: 60, data: "v=spf1 -all" };
+  for (const invalid of [
+    { Question: [{ name: "another.example.", type: 16 }] },
+    { Question: [{ name: "example.com.", type: 1 }] },
+    { Status: 3 },
+    { Answer: ["one.example", "two.example"].map(data => ({ ...txt, type: 5, data })) },
+    { Answer: [{ ...txt, type: 5, data: "example.com." }] },
+    { Answer: [txt, { ...txt, type: 5, data: "alias.example." }] },
+    { Answer: [{ ...txt, type: 5, data: "bad..example" }] },
+    { Answer: [{ ...txt, data: '"v=spf1 -all" garbage' }] },
+    { Answer: [{ ...txt, data: '"v=spf1 \\999"' }] },
+  ]) {
+    const fallback = createFetch();
+    await withFetch((url, init) => {
+      const params = new URL(url).searchParams;
+      return params.get("name") === "example.com" && params.get("type") === "TXT"
+        ? Response.json({ Status: 0, Answer: [txt], AD: true, ...invalid }) : fallback(url, init);
+    }, async () => {
+      const { response, body } = await lookup();
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(body.spf, []);
+      assert.ok(body.errors.txt);
+      assert.equal(body.dnssec.txt, false);
+    });
+  }
+});
+
+test("invalid addresses and MX exchanges never generate mail destinations", async () => {
+  for (const [type, code, data] of [
+    ["A", 1, "300.1.1.1"], ["A", 1, "127.1"], ["A", 1, "01.2.3.4"],
+    ["AAAA", 28, "2001:::1"], ["AAAA", 28, "192.0.2.1"],
+    ["MX", 15, "5 ."], ["MX", 15, "0 mail..example."], ["MX", 15, "1 192.0.2.1."],
+    ["MX", 15, "10 mail.example.com/path"], ["MX", 15, "0 -bad.example."],
+  ]) {
+    const fetchImpl = createFetch({ answers: {
+      ["example.com|" + type]: [{ type: code, data, TTL: 60 }],
+      ...(type === "MX" && { "example.com|A": [{ type: 1, data: "192.0.2.1", TTL: 60 }] }),
+    } });
+    await withFetch(fetchImpl, async () => {
+      const { body } = await lookup();
+      assert.ok(body.errors[type.toLowerCase()], data);
+      assert.deepEqual(body.dane, []);
+      assert.equal(body.nullMx, false);
+      assert.ok(!fetchImpl.calls.some(({ url }) => url.includes("type=TLSA")));
+    });
+  }
+});
+
+test("an NS failure preserves alias metadata from a successful base lookup", async () => {
+  await withFetch(createFetch({
+    statuses: { "example.com|NS": 2, "example.com|A": 3 },
+    answers: { "example.com|A": [{ type: 5, TTL: 10, data: "missing.example." }] },
+  }), async () => {
+    const { body } = await lookup();
+    assert.equal(body.domainExists, true);
+    assert.equal(body.aliasTargetMissing, true);
+    assert.equal(body.canonicalName, "missing.example");
+    const ui = await createUi();
+    ui.render(body);
+    assert.match(ui.out.innerHTML, /exists, but its target/);
+  });
+});
+
+test("conflicting domain existence leaves DMARC np unresolved and precludes implicit MX", async () => {
+  await withFetch(createFetch({
+    statuses: { "sub.example.com|NS": 3 },
+    answers: {
+      "sub.example.com|A": [{ type: 1, TTL: 60, data: "192.0.2.1" }],
+      "_dmarc.example.com|TXT": [{ type: 16, TTL: 60, data: "v=DMARC1; p=reject; np=none; t=y; psd=n" }],
+    },
+  }), async () => {
+    const { body } = await lookup("sub.example.com");
+    assert.equal(body.domainExists, null);
+    assert.equal(body.dmarcDiscovery.valid, true);
+    assert.equal(body.dmarcDiscovery.requestedPolicy, null);
+    assert.equal(body.dmarcDiscovery.effectivePolicy, null);
+    assert.equal(body.daneMeta.implicitMx, false);
+    const ui = await createUi();
+    ui.render(body);
+    assert.match(ui.out.innerHTML, /DNS responses disagree/);
+    assert.match(ui.out.innerHTML, /Effective DMARC policy is uncertain/);
+  });
+});
+
+test("DMARC discovery requires authentication throughout the walk and ignores unknown tags", async () => {
+  for (const secure of [true, false]) {
+    await withFetch(createFetch({
+      authenticated: { "_dmarc.example.com|TXT": true, "_dmarc.sub.example.com|TXT": secure },
+      answers: { "_dmarc.example.com|TXT": [{
+        type: 16, TTL: 60, data: "v=DMARC1; extra=one; extra=two; p=reject; psd=n",
+      }] },
+    }), async () => {
+      const { body } = await lookup("sub.example.com");
+      assert.equal(body.dmarcDiscovery.effectivePolicy, "reject");
+      assert.equal(body.dnssec.dmarc, secure);
+      assert.equal(body.dmarcDiscovery.queries[1].dnssec, true);
+    });
+  }
+});
+
+test("malformed DMARC mailto and unescaped delimiters cannot activate reporting fallback", async () => {
+  for (const uri of ["mailto:nobody", "mailto:a@@example.com", "mailto:a@example.com!bad"]) {
+    await withFetch(createFetch({ answers: {
+      "_dmarc.example.com|TXT": [{ type: 16, TTL: 60, data: "v=DMARC1; p=bad; rua=" + uri }],
+    } }), async () => {
+      const { body } = await lookup();
+      assert.equal(body.dmarcDiscovery.valid, false);
+    });
+  }
+});
+
+test("authentication of a TLSA record does not imply authentication of the MX route", async () => {
+  const ui = await createUi();
+  for (const secure of [true, false]) {
+    await withFetch(createFetch({
+      answers: {
+        "example.com|MX": [{ type: 15, TTL: 60, data: "10 mail.example.com." }],
+        "_25._tcp.mail.example.com|TLSA": [{ type: 52, TTL: 60, data: "3 1 1 " + "01".repeat(32) }],
+      },
+      authenticated: { "example.com|MX": secure, "_25._tcp.mail.example.com|TLSA": true },
+    }), async () => {
+      const { body } = await lookup();
+      assert.equal(body.dane[0].dnssec, true);
+      assert.equal(body.dane[0].mxDnssec, secure);
+      ui.render(body);
+      assert.equal(ui.out.innerHTML.includes("mail route is not authenticated"), !secure);
+    });
+  }
+});
+
+test("MTA-STS rejects control characters in discovery and invalid UTF-8 in the policy", async () => {
+  for (const invalidTxt of [true, false]) {
+    const discovery = invalidTxt ? "v=STSv1;\nid=one" : "v=STSv1; id=one";
+    const prefix = new TextEncoder().encode("version: STSv1\nmode: none\nmax_age: 0\nextension: ");
+    await withFetch(createFetch({
+      answers: { "_mta-sts.example.com|TXT": [{ type: 16, TTL: 60, data: discovery }] },
+      policy: { body: new Uint8Array([...prefix, 0xff]) },
+    }), async () => {
+      const { body } = await lookup();
+      assert.equal(body.mtaStsValidation.valid, !invalidTxt);
+      assert.equal(body.mtaStsPolicy.valid, false);
+      assert.equal(!!body.mtaStsPolicy.skipped, invalidTxt);
+      if (!invalidTxt) {
+        assert.equal(body.mtaStsPolicy.found, true);
+        assert.match(body.mtaStsPolicy.reason, /UTF-8/);
+      }
+    });
+  }
 });

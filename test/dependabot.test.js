@@ -1,274 +1,141 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import vm from "node:vm";
+import { eligible, mergeUpdate, verifiedUpdate } from "../.github/scripts/dependabot.mjs";
 
-const workflow = readFileSync(
-  new URL("../.github/workflows/dependabot-auto-merge.yml", import.meta.url),
-  "utf8",
-);
-const scriptMatch = workflow.match(/node --input-type=module <<'NODE'\r?\n([\s\S]*?)^[ \t]*NODE\r?$/m);
-assert.ok(scriptMatch, "The auto-merge eligibility script must be present.");
-const eligibilityScript = scriptMatch[1].replace(
-  /^[ \t]*import \{ appendFileSync \} from "node:fs";\r?\n/m,
-  "",
-);
-const commitScriptMatch = workflow.match(/node --input-type=module <<'PR_VALIDATION'\r?\n([\s\S]*?)^[ \t]*PR_VALIDATION\r?$/m);
-assert.ok(commitScriptMatch, "The current-PR verification script must be present.");
-const commitScript = commitScriptMatch[1].replace(
-  /^[ \t]*import \{ (?:appendFileSync|execFileSync) \} from "node:(?:fs|child_process)";\r?\n/gm,
-  "",
-);
-const conditionMatch = workflow.match(/^    if: >-\r?\n((?:      [^\r\n]+\r?\n)+)/m);
-assert.ok(conditionMatch, "The auto-merge job condition must be present.");
-const jobCondition = conditionMatch[1].trim();
+const before = { devDependencies: { wrangler: "^4.170.0", "@playwright/test": "^1.65.1" } };
+const after = { devDependencies: { wrangler: "^4.171.1", "@playwright/test": "^1.65.2" } };
+const base = "a".repeat(40);
+const sha = "b".repeat(40);
+const bot = { login: "dependabot[bot]" };
+const repo = { full_name: "owner/nslookup", owner: { login: "owner" }, default_branch: "main" };
+const branch = "dependabot/npm_and_yarn/development-tools-95ac6b559e";
 
-function dependency(overrides = {}) {
-  return {
-    dependencyName: "wrangler",
-    dependencyType: "direct:development",
-    updateType: "version-update:semver-patch",
-    packageEcosystem: "npm_and_yarn",
-    directory: "/",
-    ...overrides,
+for (const [version, allowed] of [
+  ["^4.170.1", true], ["^4.171.0", true], ["^4.170.0", false], ["^4.169.5", false],
+  ["^5.0.0", false], ["^4.171.0-beta", false], ["^4.0171.0", false], ["^4.171.0 || ^5", false],
+  ["latest", false], ["file:local", false], [null, false], [["^4.170.1"], false],
+]) {
+  test("Dependabot Wrangler version " + JSON.stringify(version), () => {
+    assert.equal(eligible(before, { devDependencies: { ...before.devDependencies, wrangler: version } }), allowed);
+  });
+}
+
+test("Dependabot limits grouped changes to the two root development tools", () => {
+  assert.equal(eligible(before, after), true);
+  assert.equal(eligible(before, { devDependencies: { ...before.devDependencies, "@playwright/test": "^1.66.0" } }), true);
+  for (const extra of [
+    { scripts: { test: "true" } }, { dependencies: { wrangler: "^4.171.1" } },
+    { devDependencies: { ...after.devDependencies, another: "^1.0.0" } },
+    { devDependencies: { ...after.devDependencies, "@playwright/test": "^2.0.0" } },
+    { devDependencies: { wrangler: "^4.171.1" } },
+  ]) assert.equal(eligible(before, { ...after, ...extra }), false);
+});
+
+function fixture() {
+  const run = {
+    actor: bot, event: "pull_request", conclusion: "success", path: ".github/workflows/ci.yml",
+    head_repository: repo, head_sha: sha, head_branch: branch, pull_requests: [],
   };
-}
-
-function evaluateEligibility(metadata) {
-  let output = "";
-  const messages = [];
-  vm.runInNewContext(eligibilityScript, {
-    process: {
-      env: {
-        UPDATED_DEPENDENCIES: metadata,
-        GITHUB_OUTPUT: "github-output",
-      },
-    },
-    appendFileSync(path, value) {
-      assert.equal(path, "github-output");
-      output += value;
-    },
-    console: { log: (message) => messages.push(message) },
-  });
-  return { output, messages };
-}
-
-const updateCases = [
-  ["Wrangler patch", [dependency()], true],
-  ["Playwright minor", [dependency({
-    dependencyName: "@playwright/test",
-    updateType: "version-update:semver-minor",
-  })], true],
-  ["grouped patch and minor", [
-    dependency(),
-    dependency({ dependencyName: "@playwright/test", updateType: "version-update:semver-minor" }),
-  ], true],
-  ["major update", [dependency({ updateType: "version-update:semver-major" })], false],
-  ["group containing a major", [
-    dependency(),
-    dependency({ dependencyName: "@playwright/test", updateType: "version-update:semver-major" }),
-  ], false],
-  ["another npm package", [dependency({ dependencyName: "another-package" })], false],
-  ["group containing another package", [
-    dependency(),
-    dependency({ dependencyName: "another-package" }),
-  ], false],
-  ["production dependency", [dependency({ dependencyType: "direct:production" })], false],
-  ["indirect dependency", [dependency({ dependencyType: "indirect" })], false],
-  ["group containing a production dependency", [
-    dependency(),
-    dependency({ dependencyName: "@playwright/test", dependencyType: "direct:production" }),
-  ], false],
-  ["GitHub Actions update", [dependency({ packageEcosystem: "github_actions" })], false],
-  ["another directory", [dependency({ directory: "/another-project" })], false],
-  ["missing update type", [dependency({ updateType: undefined })], false],
-  ["missing package name", [dependency({ dependencyName: undefined })], false],
-];
-
-for (const [name, updates, eligible] of updateCases) {
-  test(`Dependabot eligibility: ${name}`, () => {
-    const { output, messages } = evaluateEligibility(JSON.stringify(updates));
-    assert.equal(output, `eligible=${eligible}\n`);
-    assert.equal(messages.length, 1);
-    assert.match(messages[0], eligible ? /enabling auto-merge/ : /Skipping auto-merge/);
-  });
-}
-
-for (const metadata of ["[]", "{}", "null"]) {
-  test(`Dependabot rejects invalid metadata: ${metadata}`, () => {
-    assert.throws(() => evaluateEligibility(metadata), /Expected at least one verified Dependabot/);
-  });
-}
-
-test("Dependabot rejects malformed JSON", () => {
-  assert.throws(() => evaluateEligibility("not JSON"), { name: "SyntaxError" });
-});
-
-function verifiedCommit() {
-  return {
-    sha: "dependabot-head",
-    author: { login: "dependabot[bot]" },
-    commit: { verification: { verified: true } },
+  const pr = {
+    number: 44, state: "open", draft: false, user: bot, commits: 1, changed_files: 2,
+    base: { repo, ref: "main", sha: base },
+    head: { repo, ref: branch, sha },
   };
-}
-
-function evaluateCurrentPr({
-  commits = [verifiedCommit()],
-  pr = {},
-  eventSha = "dependabot-head",
-  commands = [],
-  commitError = null,
-} = {}) {
-  let output = "";
-  const messages = [];
-  const prUrl = "https://github.com/luberan/nslookup/pull/1";
-  const endpoint = "repos/luberan/nslookup/pulls/1/commits?per_page=2";
-  vm.runInNewContext(commitScript, {
-    process: {
-      env: {
-        GITHUB_REPOSITORY: "luberan/nslookup",
-        GITHUB_OUTPUT: "github-output",
-        PR_URL: prUrl,
-        PR_NUMBER: "1",
-        PR_HEAD_SHA: eventSha,
-        DEFAULT_BRANCH: "main",
-      },
-    },
-    execFileSync(command, args) {
-      assert.equal(command, "gh");
-      commands.push(Array.from(args));
-      if (args[0] === "pr" && args[1] === "view") {
-        return JSON.stringify({
-          autoMergeRequest: {},
-          baseRefName: "main",
-          headRefOid: "dependabot-head",
-          isDraft: false,
-          ...pr,
-        });
-      }
-      if (args[0] === "pr" && args[1] === "merge") {
-        assert.deepEqual(Array.from(args), ["pr", "merge", "--disable-auto", prUrl]);
-        return "";
-      }
-      assert.deepEqual(Array.from(args), ["api", endpoint]);
-      if (commitError) throw commitError;
-      return JSON.stringify(commits);
-    },
-    appendFileSync(path, value) {
-      assert.equal(path, "github-output");
-      output += value;
-    },
-    console: { log: (message) => messages.push(message) },
-  });
-  return { output, messages, commands };
-}
-
-test("Dependabot verifies the complete current PR and revokes the previous decision first", () => {
-  const { output, commands } = evaluateCurrentPr();
-  assert.equal(output, "verified=true\n");
-  assert.deepEqual(commands[1].slice(0, 3), ["pr", "merge", "--disable-auto"]);
-  assert.equal(commands[2][0], "api");
-});
-
-test("Dependabot does not try to revoke auto-merge when it is already disabled", () => {
-  const { output, commands } = evaluateCurrentPr({ pr: { autoMergeRequest: null } });
-  assert.equal(output, "verified=true\n");
-  assert.equal(commands.length, 2);
-  assert.equal(commands[1][0], "api");
-});
-
-test("Dependabot revokes auto-merge when a human commit follows a verified bot commit", () => {
-  const { output, commands, messages } = evaluateCurrentPr({
-    commits: [
-      verifiedCommit(),
-      { ...verifiedCommit(), sha: "human-head", author: { login: "maintainer" } },
-    ],
-    pr: { headRefOid: "human-head" },
-    eventSha: "human-head",
-  });
-  assert.equal(output, "verified=false\n");
-  assert.deepEqual(commands[1].slice(0, 3), ["pr", "merge", "--disable-auto"]);
-  assert.equal(commands[2][0], "api");
-  assert.match(messages.at(-1), /::notice::Skipping auto-merge/);
-});
-
-const invalidPrCases = [
-  ["multiple verified bot commits", { commits: [verifiedCommit(), verifiedCommit()] }],
-  ["unverified signature", { commits: [{
-    ...verifiedCommit(), commit: { verification: { verified: false } },
-  }] }],
-  ["human commit author", { commits: [{
-    ...verifiedCommit(), author: { login: "maintainer" },
-  }] }],
-  ["missing commit author", { commits: [{ ...verifiedCommit(), author: null }] }],
-  ["stale event head", { eventSha: "older-head" }],
-  ["commit does not match the PR head", { commits: [{ ...verifiedCommit(), sha: "different-head" }] }],
-  ["draft PR", { pr: { isDraft: true } }],
-  ["another base branch", { pr: { baseRefName: "another-branch" } }],
-  ["empty commit list", { commits: [] }],
-];
-
-for (const [name, options] of invalidPrCases) {
-  test(`Dependabot current-PR verification: ${name}`, () => {
-    const { output, messages } = evaluateCurrentPr(options);
-    assert.equal(output, "verified=false\n");
-    assert.match(messages.at(-1), /::notice::Skipping auto-merge/);
-  });
-}
-
-test("Dependabot revokes auto-merge before a commit API error", () => {
-  const commands = [];
-  assert.throws(() => evaluateCurrentPr({
-    commands, commitError: new Error("Commit API unavailable"),
-  }), /Commit API unavailable/);
-  assert.deepEqual(commands[1].slice(0, 3), ["pr", "merge", "--disable-auto"]);
-});
-
-test("Dependabot rejects an invalid commit API response after revoking auto-merge", () => {
-  const commands = [];
-  assert.throws(() => evaluateCurrentPr({ commits: {}, commands }), /Expected the current PR commit list/);
-  assert.deepEqual(commands[1].slice(0, 3), ["pr", "merge", "--disable-auto"]);
-});
-
-function eventContext() {
-  return {
-    repository: "luberan/nslookup",
-    event: {
-      repository: { default_branch: "main" },
-      pull_request: {
-        user: { login: "dependabot[bot]" },
-        head: { repo: { full_name: "luberan/nslookup" } },
-        base: { ref: "main" },
-        draft: false,
-      },
-    },
+  const commit = {
+    author: bot, sha, parents: [{ sha: base }], commit: { verification: { verified: true } },
+    files: ["package-lock.json", "package.json"].map(filename => ({ filename, status: "modified" })),
   };
+  const pulls = [{ number: pr.number, user: bot }];
+  const responses = {
+    ["pulls?state=open&per_page=2&head=" + encodeURIComponent("owner:" + branch)]: pulls,
+    "pulls/44": pr,
+    ["commits/" + sha]: commit,
+    ["contents/package.json?ref=" + base]: { content: Buffer.from(JSON.stringify(before)).toString("base64") },
+    ["contents/package.json?ref=" + sha]: { content: Buffer.from(JSON.stringify(after)).toString("base64") },
+  };
+  return { run, pr, commit, pulls, get: path => {
+    assert.ok(Object.hasOwn(responses, path), path);
+    return responses[path];
+  } };
 }
 
-const eventCases = [
-  ["Dependabot in this repository", () => {}, true],
-  ["human author", (github) => { github.event.pull_request.user.login = "contributor"; }, false],
-  ["fork branch", (github) => { github.event.pull_request.head.repo.full_name = "contributor/nslookup"; }, false],
-  ["another base still revokes an old decision", (github) => { github.event.pull_request.base.ref = "another-branch"; }, true],
-  ["draft PR still revokes an old decision", (github) => { github.event.pull_request.draft = true; }, true],
-];
+function evaluate({ run, get }) {
+  return verifiedUpdate({ repository: repo, workflow_run: run }, base, get);
+}
 
-for (const [name, modify, eligible] of eventCases) {
-  test(`Dependabot job guard: ${name}`, () => {
-    const github = eventContext();
-    modify(github);
-    assert.equal(vm.runInNewContext(jobCondition, { github }), eligible);
+test("Dependabot resolves an open PR and returns only the tested commit", () => {
+  assert.deepEqual(evaluate(fixture()), { number: 44, sha });
+});
+
+for (const [name, change] of [
+  ["failed CI", f => f.run.conclusion = "failure"],
+  ["cancelled CI", f => f.run.conclusion = "cancelled"],
+  ["push", f => f.run.event = "push"],
+  ["other workflow", f => f.run.path = ".github/workflows/other.yml"],
+  ["human actor", f => f.run.actor = { login: "someone" }],
+  ["fork run", f => f.run.head_repository = { full_name: "fork/nslookup" }],
+  ["Actions update", f => f.run.head_branch = "dependabot/github_actions/checkout"],
+  ["no open PR", f => f.pulls.pop()],
+  ["ambiguous PR", f => f.pulls.push(f.pr)],
+  ["human author", f => f.pr.user = { login: "someone" }],
+  ["closed", f => f.pr.state = "closed"],
+  ["draft", f => f.pr.draft = true],
+  ["moved head", f => f.pr.head.sha = base],
+  ["other branch", f => f.pr.head.ref = "other"],
+  ["fork PR", f => f.pr.head.repo = { full_name: "fork/nslookup" }],
+  ["retargeted", f => f.pr.base.ref = "dev"],
+  ["base advanced", f => f.pr.base.sha = sha],
+  ["multiple commits", f => f.pr.commits++],
+  ["extra files", f => f.pr.changed_files++],
+  ["unexpected commit", f => f.commit.sha = base],
+  ["human commit", f => f.commit.author = { login: "someone" }],
+  ["unsigned", f => f.commit.commit.verification.verified = false],
+  ["merge commit", f => f.commit.parents.push({ sha })],
+  ["stale parent", f => f.commit.parents[0].sha = sha],
+  ["workflow change", f => f.commit.files[0].filename = ".github/workflows/ci.yml"],
+  ["renamed file", f => f.commit.files[1].status = "renamed"],
+]) {
+  test("Dependabot skips " + name, () => {
+    const f = fixture();
+    change(f);
+    assert.equal(evaluate(f), null);
   });
 }
 
-test("Dependabot auto-merge uses verified metadata without checking out PR code or bypassing checks", () => {
-  assert.match(workflow, /pull_request_target:/);
-  assert.match(workflow, /uses: dependabot\/fetch-metadata@[0-9a-f]{40}\s/);
-  assert.doesNotMatch(workflow, /uses:\s*actions\/checkout@/);
-  assert.doesNotMatch(workflow, /skip-(?:commit-)?verification:/);
-  assert.match(workflow, /converted_to_draft, edited/);
-  assert.match(workflow, /if: steps\.commit\.outputs\.verified == 'true'/);
-  assert.match(workflow, /if: steps\.eligibility\.outputs\.eligible == 'true'/);
-  assert.match(workflow, /gh pr merge --auto --squash --match-head-commit "\$PR_HEAD_SHA" "\$PR_URL"/);
-  assert.doesNotMatch(workflow, /--admin\b/);
+test("The merge is conditional on the tested SHA and never retried without it", () => {
+  const { run, get } = fixture();
+  for (const merged of [true, false]) {
+    const requests = [];
+    function api(path, ...args) {
+      if (!args.length) return get(path);
+      requests.push([path, ...args]);
+      return { merged };
+    }
+    const execute = () => mergeUpdate({ repository: repo, workflow_run: run }, base, api);
+    if (merged) assert.equal(execute(), 44);
+    else assert.throws(execute, /did not merge/);
+    assert.deepEqual(requests, [["pulls/44/merge", "--method", "PUT", "-f", "merge_method=squash", "-f", "sha=" + sha]]);
+  }
+});
+
+test("An API failure aborts verification before any merge request", () => {
+  const { run, get } = fixture();
+  assert.throws(() => mergeUpdate({ repository: repo, workflow_run: run }, base, (path, ...args) => {
+    assert.equal(args.length, 0);
+    if (path.startsWith("contents/")) throw new Error("API unavailable");
+    return get(path);
+  }), /API unavailable/);
+});
+
+test("Privileged workflow uses only trusted code and a conditional merge", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/dependabot-auto-merge.yml", import.meta.url), "utf8");
+  const script = readFileSync(new URL("../.github/scripts/dependabot.mjs", import.meta.url), "utf8");
+  assert.match(workflow, /workflow_run:\s+workflows: \[CI\]\s+types: \[completed\]/);
+  assert.match(workflow, /ref: \$\{\{ github.sha \}\}/);
+  assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /package-manager-cache: false/);
+  assert.match(workflow, /run: node \.github\/scripts\/dependabot\.mjs/);
+  assert.doesNotMatch(workflow, /pull_request_target|download-artifact|actions\/cache|npm (ci|install)|head_sha/);
+  assert.doesNotMatch(script, /--admin|--auto/);
 });
