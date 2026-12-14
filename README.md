@@ -25,7 +25,7 @@ Cloudflare Worker for comprehensive DNS analysis of a domain, with a focus on em
 | **DANE / TLSA** | `_25._tcp.<mx-host>` for each MX | DNS-based Authentication of Named Entities (with DNSSEC validation). MX hosts are sorted by priority and capped at 15; coverage metadata makes truncation explicit. Domains with no MX but a valid A/AAAA record use the RFC 5321 implicit MX. For a securely resolved implicit MX alias, TLSA is checked at the canonical name first and then the original name if necessary. |
 
 ### DNSSEC
-Every DoH query uses the `do=1` flag and propagates the **AD bit** (Authenticated Data) from the response. Each relevant UI panel distinguishes **DNSSEC authenticated** from **DNSSEC not authenticated**. The latter is informational for ordinary DNS records; an unauthenticated TLSA record is explicitly marked untrusted because DANE depends on DNSSEC.
+Every DoH query uses the `do=1` flag and reads the **AD bit** (Authenticated Data) from the response. Each relevant UI panel distinguishes **DNSSEC authenticated** from **DNSSEC not authenticated**. The latter is informational for ordinary DNS records; an unauthenticated TLSA record is explicitly marked untrusted because DANE depends on DNSSEC.
 
 ### Configuration validation
 The UI warns about common configuration mistakes:
@@ -62,6 +62,7 @@ Returns JSON with all results. DNS queries run in parallel via DNS-over-HTTPS (`
   "domain": "example.com",
   "domainExists": true,
   "canonicalName": "example.com",
+  "aliasTargetMissing": false,
   "aliases": [],
   "ns": [{ "data": "ns1.example.com", "ttl": 3600 }],
   "a": [{ "data": "93.184.216.34", "ttl": 300 }],
@@ -89,7 +90,7 @@ Returns JSON with all results. DNS queries run in parallel via DNS-over-HTTPS (`
   },
   "tlsRpt": ["v=TLSRPTv1; rua=mailto:tlsrpt@example.com"],
   "bimi": ["v=BIMI1; l=https://example.com/logo.svg"],
-  "dane": [{ "mx": "mail.example.com", "preference": 10, "implicit": false, "tlsaBaseDomain": "mail.example.com", "tlsa": [], "dnssec": true, "status": 0 }],
+  "dane": [{ "mx": "mail.example.com", "preference": 10, "implicit": false, "tlsaBaseDomain": "mail.example.com", "tlsa": [], "mxDnssec": true, "dnssec": true, "status": 0 }],
   "daneMeta": { "candidates": 1, "checked": 1, "truncated": false, "limit": 15, "implicitMx": false },
   "dnssec": { "ns": true, "a": true, "aaaa": true, "mx": true, "txt": true, "dmarc": true, "mtaStsTxt": true, "tlsRpt": true, "bimi": true },
   "status":  { "ns": 0, "a": 0, "aaaa": 0, "mx": 0, "txt": 0, "dmarc": 0, "mtaStsTxt": 0, "tlsRpt": 0, "bimi": 0 },
@@ -103,15 +104,25 @@ Resolver errors (other than NXDOMAIN) and transport failures are also exposed in
 a misleading empty `200` response.
 
 `domainExists` is `true`, `false`, or `null` when existence could not be
-determined. `aliases` contains `{name, target, ttl}` entries from the NS query;
-`canonicalName` is its final name. A CNAME followed by NXDOMAIN proves the alias
-exists, not that the original domain is absent.
+determined because the base queries disagree. `aliases` contains
+`{name, target, ttl}` entries from the first successful lookup in NS, A, AAAA,
+MX, TXT order. `canonicalName` is its final name. A CNAME followed by NXDOMAIN
+sets `aliasTargetMissing` to true while the original alias exists.
+
+The `dnssec` flag on a DANE entry describes the TLSA response. `mxDnssec`
+describes authentication of the MX lookup and, for implicit MX, the address
+records used for discovery. The UI warns when TLSA is authenticated but the
+route to the mail server is not.
 
 DMARC policy precedence is Author Domain, Organizational Domain, then PSD.
 Invalid policy tags use the RFC 9989 reporting-only `p=none` fallback when a
 valid `rua` URI is available. Otherwise the discovered record is retained with
 `valid: false` and null requested/effective policies. Reasons are returned in
-`dmarcDiscovery.warnings` and displayed in the UI.
+`dmarcDiscovery.warnings` and displayed in the UI. If existence is uncertain
+and the inherited non-existent subdomain policy differs, a valid record can
+also have null requested and effective policies. `dnssec.dmarc` requires
+authenticated responses throughout discovery. The individual AD bits remain
+available under `dmarcDiscovery.queries`.
 
 `mtaStsPolicy.valid` requires valid syntax and matching receiving MX hosts,
 except that a valid `mode: none` policy is a successful opt-out. A policy can
@@ -207,13 +218,16 @@ The canonical/original TLSA fallback is used only for the sole implicit MX, so
 it does not increase that worst case. Each DoH or policy fetch has a 5-second
 timeout covering response headers and body reading. All fetches share a
 15-second lookup deadline, including sequential DMARC discovery, and observe
-the incoming request's cancellation signal.
+the incoming request's cancellation signal. The Worker refuses DoH redirects
+and caps each JSON response at 512 KiB while streaming. It checks the echoed
+question when present, validates record data and rejects contradictory or
+truncated answers. Failures are isolated to the affected query.
 
 ## Caching
 
 - **HTML** template — `Cache-Control: no-store` to prevent reuse of the CSP nonce
-- **JSON API** — `Cache-Control: public, max-age=60` (successful responses)
-- **DoH queries** — `cf: { cacheTtl: 60, cacheEverything: true }` (Cloudflare edge cache)
+- **JSON API** — `Cache-Control: no-store` because results can contain partial failures and HTTPS policy data
+- **DoH queries** — use the resolver's caching policy without forcing a fixed edge TTL
 - **MTA-STS policy** — never HTTP-cached (`cache: "no-store"`)
 
 ## Deployment
@@ -261,9 +275,9 @@ advisories from the lockfile with `npm run audit`, including development depende
 without installing packages. The audit
 also runs daily on the default branch. Dependabot
 checks npm and GitHub Actions weekly. Wrangler and Playwright npm patch/minor
-updates are grouped and automatically squash-merged after the required CI
-checks pass and the branch is up to date. Major and GitHub Actions updates
-remain manual. Cloudflare Workers Builds deploys changes that reach `main`.
+updates are grouped. A separate workflow verifies the signed change after
+successful PR CI and squash-merges only that tested revision if it is current.
+Major, lockfile-only and GitHub Actions changes require manual review. Cloudflare Workers Builds deploys changes that reach `main`.
 See [Dependency updates](CONTRIBUTING.md#dependency-updates) for the automation
 policy and [Testing](CONTRIBUTING.md#testing) for lockfile and override maintenance.
 

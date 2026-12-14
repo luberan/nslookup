@@ -182,3 +182,18 @@ test("real Worker serves security headers and rejects invalid API requests", asy
   expect(invalidMethod.status()).toBe(405);
   expect(invalidMethod.headers().allow).toBe("GET, HEAD");
 });
+
+test("non-JSON rate limits show the HTTP status and leave the form usable", async ({ page }) => {
+  let limited = true;
+  await page.route("**/api/dns?**", route => limited
+    ? route.fulfill({ status: 429, contentType: "text/html", body: "<h1>Too many requests</h1>" })
+    : route.fulfill({ json: lookupResult() }));
+  await page.goto("/");
+  await page.locator("#name").fill(domain);
+  await page.locator("#name").press("Enter");
+  await expect(page.getByRole("status")).toHaveText("Lookup failed: HTTP 429");
+  await expect(page.locator("#out")).toBeEmpty();
+  limited = false;
+  await page.locator("#name").press("Enter");
+  await expect(page.getByRole("status")).toHaveText("Results for " + domain);
+});

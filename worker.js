@@ -4,6 +4,7 @@
 
 const MAX_TLSA_HOSTS = 15;
 const MAX_DMARC_QUERIES = 8;
+const MAX_DOH_BYTES = 512 * 1024; // Allow for JSON and escaped DNS wire data.
 const FETCH_TIMEOUT_MS = 5000;
 const LOOKUP_TIMEOUT_MS = 15000;
 
@@ -33,7 +34,7 @@ export default {
         return json({ error: "Method not allowed. Use GET." }, 405, { allow: "GET, OPTIONS" });
       }
 
-      const rawName = (url.searchParams.get("name") || "").trim();
+      const rawName = url.searchParams.get("name") || "";
 
       if (!rawName) return json({ error: "Missing ?name parameter" }, 400);
 
@@ -70,13 +71,15 @@ export default {
         }, 502);
       }
 
-      const domainExists = results.NS.exists
-        ?? baseTypes.map((type) => results[type].exists).find((exists) => exists != null)
-        ?? null;
+      const resolved = baseTypes.map(type => results[type]).filter(result => !result.error);
+      const identity = resolved[0];
+      // A stale negative response can disagree with the other RRsets.
+      const domainExists = resolved.every(result => result.exists === identity.exists)
+        ? identity.exists : null;
 
       // SPF (from TXT)
       const spf = (results.TXT?.answers || [])
-        .map((rr) => normalizeTxt(rr.data))
+        .map((rr) => rr.data)
         .filter((txt) => /^v=spf1(?: |$)/i.test(txt));
 
       const mxRecords = [...(results.MX?.answers || [])]
@@ -105,7 +108,7 @@ export default {
       const addressResults = [results.A, results.AAAA]
         .filter((result) => !result.error && result.status === 0 && result.answers.length);
       const hasAddress = addressResults.length > 0;
-      if (!mxRecords.length && results.MX?.status === 0 && !results.MX?.error && hasAddress) {
+      if (domainExists && !mxRecords.length && results.MX.status === 0 && hasAddress) {
         mxCandidates.push({ mx: name, preference: 0, implicit: true });
       }
       const daneCandidates = mxCandidates.slice(0, MAX_TLSA_HOSTS);
@@ -145,7 +148,8 @@ export default {
       if (mtaStsPolicy.valid) {
         const hosts = mxCandidates.map((candidate) => candidate.implicit
           ? results.MX.canonicalName || candidate.mx : candidate.mx);
-        const mxError = nullMxConflict ? "null MX is combined with other MX records"
+        const mxError = domainExists === null ? "conflicting DNS responses"
+          : nullMxConflict ? "null MX is combined with other MX records"
           : results.MX.error || (!hosts.length && (results.A.error || results.AAAA.error));
         mtaStsPolicy.mxValidation = validateMtaStsMx(mtaStsPolicy.policy, hosts, mxError);
         mtaStsPolicy.valid = mtaStsPolicy.policy.mode === "none"
@@ -154,11 +158,11 @@ export default {
       }
 
       const tlsRpt = (tlsRptQ.answers || [])
-        .map((rr) => normalizeTxt(rr.data))
+        .map((rr) => rr.data)
         .filter((txt) => /^v=TLSRPTv1[ \t]*;/.test(txt));
 
       const bimi = (bimiQ.answers || [])
-        .map((rr) => normalizeTxt(rr.data))
+        .map((rr) => rr.data)
         .filter((txt) => /^v=BIMI1(?:[ \t]*;|$)/i.test(txt));
 
       const dkim = dkimSelectors.map((selector, i) => {
@@ -166,7 +170,6 @@ export default {
         const txtQ = dkimRes[i * 2 + 1] || {};
         const cname = cnameQ.answers || [];
         const txt = (txtQ.answers || [])
-          .map((rr) => ({ data: normalizeTxt(rr.data), ttl: rr.ttl }))
           // Keep only TXT that looks like a DKIM key, not the CNAME-chain
           // hostname a TXT query also returns for delegated (M365) selectors.
           .filter((rr) => /(?:^|;)[ \t]*p[ \t]*=/.test(rr.data));
@@ -184,7 +187,8 @@ export default {
         ...candidate,
         tlsaBaseDomain: tlsaResults[i]?.baseDomain || candidate.mx,
         tlsa: tlsaResults[i]?.answers || [],
-        // DANE without DNSSEC is meaningless — propagate the AD bit from the DoH response
+        // Keep TLSA authentication separate from how the destination was selected.
+        mxDnssec: results.MX.ad && (!candidate.implicit || addressResults.every(result => result.ad)),
         dnssec: !!tlsaResults[i]?.ad,
         status: tlsaResults[i]?.status ?? null,
         error: tlsaResults[i]?.error || null,
@@ -193,8 +197,9 @@ export default {
       return json({
         domain: name,
         domainExists,
-        canonicalName: results.NS?.canonicalName || name,
-        aliases: results.NS?.aliases || [],
+        canonicalName: identity.canonicalName,
+        aliases: identity.aliases,
+        aliasTargetMissing: identity.nxdomain && identity.aliases.length > 0,
         ns: results.NS?.answers || [],
         a: results.A?.answers || [],
         aaaa: results.AAAA?.answers || [],
@@ -267,7 +272,7 @@ export default {
 function normalizeDomain(raw) {
   // The URL hostname parser provides IDN -> A-label conversion, but the API
   // accepts a domain only, not URL syntax that could silently change its host.
-  if (/[%@/:?#\\\s]/.test(raw)) return null;
+  if (/[%@/:?#\\\s\x00-\x1f\x7f]/.test(raw)) return null;
   try {
     const hostname = new URL(`http://${raw}`).hostname.toLowerCase().replace(/\.$/, "");
     if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(hostname)) return null;
@@ -277,12 +282,15 @@ function normalizeDomain(raw) {
   }
 }
 
-function isValidDomain(name) {
-  if (!name || name.length > 253) return false;
+function isValidHostname(name) {
+  if (!name || name.length > 253 || validIpv4(name)) return false;
   const label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i;
-  const labels = name.split(".");
-  if (labels.length < 2) return false;
-  return labels.every((l) => label.test(l));
+  return name.split(".").every(part => label.test(part));
+}
+
+// The two-label minimum applies to user input. An MX target can be a TLD.
+function isValidDomain(name) {
+  return isValidHostname(name) && name.includes(".");
 }
 
 // Parses the optional `selectors` query param (comma-separated DKIM selectors).
@@ -318,8 +326,7 @@ function dmarcTreeTargets(domain) {
 
 function hasDmarcVersion(record) {
   const first = record.split(";", 1)[0];
-  const match = /^([A-Za-z]+)\s*=\s*(\S+)\s*$/.exec(first);
-  return !!match && match[1].toLowerCase() === "v" && match[2] === "DMARC1";
+  return /^[vV][ \t]*=[ \t]*DMARC1[ \t]*$/.test(first);
 }
 
 function parseDmarcRecord(record) {
@@ -334,6 +341,7 @@ function parseDmarcRecord(record) {
       continue;
     }
     const key = match[1].toLowerCase();
+    if (!["v", "p", "sp", "np", "psd", "t", "adkim", "aspf", "rua", "ruf", "fo"].includes(key)) continue;
     const value = match[2].trim();
     // Keep invalid policy values for the reporting-only fallback below.
     if (!/^[\x20-\x3A\x3C-\x7E]+$/.test(value) && !["p", "sp", "np"].includes(key)) {
@@ -376,9 +384,11 @@ function parseDmarcRecord(record) {
   if (invalidPolicy) {
     const hasReportingUri = (tags.rua || "").split(",").some((value) => {
       const uri = value.trim().replace(/!\d+[kmgt]?$/i, "");
-      if (!uri || /[\s\\]/.test(uri) || /%(?![0-9a-f]{2})/i.test(uri)) return false;
+      if (!uri || /[\s\\!<>"\x60{}|^]/.test(uri) || /%(?![0-9a-f]{2})/i.test(uri)) return false;
       try {
-        return new URL(uri).pathname !== "";
+        const parsed = new URL(uri);
+        if (parsed.protocol === "mailto:") return /^[^@]+@[^@]+$/.test(parsed.pathname);
+        return parsed.pathname !== "";
       } catch {
         return false;
       }
@@ -436,10 +446,16 @@ function finalizeDmarcDiscovery(domain, domainExists, queries, selected, error =
       : domain;
   }
 
-  const requestedPolicy = !parsed.applicable ? null : inherited
-    ? (domainExists === false && parsed.tags.np) || parsed.tags.sp || parsed.tags.p || "none"
-    : parsed.tags.p || "none";
-  const testing = parsed.applicable && parsed.tags.t === "y";
+  const ambiguous = inherited && domainExists === null && parsed.tags.np
+    && parsed.tags.np !== (parsed.tags.sp || parsed.tags.p);
+  if (ambiguous) parsed.warnings.push("conflicting DNS responses: cannot choose between np and the existing subdomain policy");
+  let requestedPolicy = null;
+  if (parsed.applicable && !ambiguous) {
+    requestedPolicy = inherited
+      ? (domainExists === false && parsed.tags.np) || parsed.tags.sp || parsed.tags.p
+      : parsed.tags.p;
+  }
+  const testing = requestedPolicy !== null && parsed.tags.t === "y";
   return {
     found: true,
     valid: parsed.applicable,
@@ -452,7 +468,7 @@ function finalizeDmarcDiscovery(domain, domainExists, queries, selected, error =
     requestedPolicy,
     effectivePolicy: applyDmarcTestMode(requestedPolicy, testing),
     testing,
-    dnssec: query.dnssec,
+    dnssec: queries.every(item => item.dnssec),
     status: query.status,
     error: null,
     queries,
@@ -471,7 +487,7 @@ async function discoverDmarcPolicy(domain, domainExists, lookupOptions) {
     // This owner cannot exist in DNS. Its parent can still publish a policy.
     if (qname.length > 253) continue;
     const result = await dohQuery(qname, "TXT", lookupOptions);
-    const records = (result.answers || []).map((answer) => normalizeTxt(answer.data));
+    const records = (result.answers || []).map((answer) => answer.data);
     const candidates = records.filter(hasDmarcVersion);
     let parsed = null;
     let warning = null;
@@ -518,7 +534,7 @@ async function discoverDmarcPolicy(domain, domainExists, lookupOptions) {
 
 async function discoverMtaSts(name, lookupOptions) {
   const query = await dohQuery(`_mta-sts.${name}`, "TXT", lookupOptions);
-  const records = query.answers.map((rr) => normalizeTxt(rr.data))
+  const records = query.answers.map((rr) => rr.data)
     .filter((txt) => /^v=STSv1(?:[ \t]*;|$)/.test(txt));
   const validation = validateMtaStsTxt(records);
   const policy = validation.valid ? await fetchMtaStsPolicy(name, lookupOptions) : {
@@ -544,6 +560,9 @@ function validateMtaStsTxt(records) {
   }
 
   const record = candidates[0];
+  if (/[^\t\x20-\x7e]/.test(record)) {
+    return { found: true, valid: false, reason: "invalid MTA-STS TXT character", record };
+  }
   const fields = record.split(";");
   if (fields.at(-1)?.trim() === "") fields.pop();
   if (fields.shift()?.trim() !== "v=STSv1" || fields.some((field) => !field.trim())) {
@@ -594,7 +613,7 @@ function htmlHeaders(origin) {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "content-security-policy":
-      `default-src 'self'; script-src 'nonce-${nonce}' 'sha256-WFdQlncGj9pVlpjRv80NhTFX8gAXmzsU4lSLlDJ7nxs=' ${origin}/cdn-cgi/challenge-platform/; style-src 'sha256-juXUtFxD5stU5VJQpx+FKTyuvupGan0scZIEJ2gA5sE='; connect-src 'self'; img-src 'self' data: https://www.lukasberan.cz; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+      `default-src 'self'; script-src 'nonce-${nonce}' 'sha256-iUCMbbq2l0DxwXgleOoLmxTOu3Liu3S5VnG5iCLmhHY=' ${origin}/cdn-cgi/challenge-platform/; style-src 'sha256-juXUtFxD5stU5VJQpx+FKTyuvupGan0scZIEJ2gA5sE='; connect-src 'self'; img-src 'self' data: https://www.lukasberan.cz; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
     "x-frame-options": "DENY",
     ...securityHeaders(),
   };
@@ -617,6 +636,9 @@ const DNS_STATUS_NAMES = {
   5: "REFUSED",
 };
 
+// Only expose diagnostics we construct, never platform or JSON parser messages.
+class DnsError extends Error {}
+
 function dnsStatusError(status) {
   if (status === 0 || status === 3) return null;
   return `DNS ${DNS_STATUS_NAMES[status] || `status ${status}`} (${status})`;
@@ -636,56 +658,16 @@ async function dohQuery(qname, type, lookupOptions) {
     timeout.signal.throwIfAborted();
     const res = await fetch(endpoint, {
       headers: { Accept: "application/dns-json" },
-      cf: { cacheTtl: 60, cacheEverything: true },
+      redirect: "manual",
       signal: timeout.signal,
     });
-    if (!res.ok) {
+    if (res.status !== 200) {
       await res.body?.cancel();
       return { status: null, ad: false, error: `DoH ${type} HTTP ${res.status}`, answers: [] };
     }
-    const data = await res.json();
-    if (!Number.isInteger(data?.Status) || (data.Answer != null && !Array.isArray(data.Answer))) {
-      throw new Error(`Invalid DoH ${type} response`);
-    }
-    if (data.TC === true) throw new Error(`Truncated DoH ${type} response`);
-    const error = dnsStatusError(data.Status);
-    if (error) return { status: data.Status, ad: false, error, answers: [] };
-    const records = data.Answer || [];
-    if (records.some((rr) => !rr || typeof rr.data !== "string" || !Number.isInteger(rr.TTL)
-      || rr.TTL < 0 || !Number.isInteger(rr.type) || typeof rr.name !== "string" || !rr.name)) {
-      throw new Error(`Invalid DoH ${type} answer`);
-    }
-    const cnameRecords = new Map(records
-      .filter((answer) => answer.type === DNS_TYPE_CODES.CNAME)
-      .map((answer) => [trimDot(answer.name).toLowerCase(), {
-        target: trimDot(answer.data).toLowerCase(), ttl: answer.TTL,
-      }]));
-    const aliases = [];
-    const visited = new Set();
-    let canonicalName = trimDot(qname).toLowerCase();
-    while (cnameRecords.has(canonicalName)) {
-      if (visited.has(canonicalName)) throw new Error(`DoH ${type} CNAME loop`);
-      visited.add(canonicalName);
-      const alias = cnameRecords.get(canonicalName);
-      aliases.push({ name: canonicalName, ...alias });
-      canonicalName = alias.target;
-    }
-    const answerOwner = type === "CNAME" ? qname.toLowerCase() : canonicalName;
-    const answers = records
-      // A JSON DoH response can include a CNAME chain before the requested
-      // records. Keep only the requested RR type so the API shape stays true.
-      .filter((answer) => answer.type === DNS_TYPE_CODES[type] && trimDot(answer.name).toLowerCase() === answerOwner)
-      .map((a) => simplifyAnswer(type, a));
-    return {
-      status: data.Status,
-      ad: data.AD === true,
-      nxdomain: data.Status === 3,
-      exists: data.Status === 0 || aliases.length > 0,
-      canonicalName,
-      aliases,
-      answers,
-      error: null,
-    };
+    const raw = await readCapped(res, MAX_DOH_BYTES);
+    if (raw === null) throw new DnsError(`DoH ${type} response too large`);
+    return parseDohResponse(JSON.parse(raw), qname, type);
   } catch (err) {
     // Network / JSON errors must not reject the surrounding Promise.all and
     // turn the whole request into an uncaught 500.
@@ -694,12 +676,75 @@ async function dohQuery(qname, type, lookupOptions) {
       ad: false,
       error: err?.name === "TimeoutError" ? `DoH ${type} timeout`
         : err?.name === "AbortError" ? `DoH ${type} cancelled`
-          : err?.message || `DoH ${type} fetch error`,
+          : err instanceof DnsError ? err.message : `DoH ${type} fetch or decoding failed`,
       answers: [],
     };
   } finally {
     timeout.dispose();
   }
+}
+
+function parseDohResponse(data, qname, type) {
+  if (!Number.isInteger(data?.Status) || data.Status < 0 || data.Status > 4095
+    || (data.Answer != null && !Array.isArray(data.Answer))
+    || (data.TC != null && typeof data.TC !== "boolean")
+    || (data.Question != null && (!Array.isArray(data.Question) || data.Question.length !== 1
+      || data.Question[0]?.type !== DNS_TYPE_CODES[type] || typeof data.Question[0].name !== "string"
+      || trimDot(data.Question[0].name).toLowerCase() !== qname.toLowerCase()))) {
+    throw new DnsError(`Invalid DoH ${type} response`);
+  }
+  if (data.TC === true) throw new DnsError(`Truncated DoH ${type} response`);
+  const error = dnsStatusError(data.Status);
+  if (error) return { status: data.Status, ad: false, error, answers: [] };
+  const records = data.Answer || [];
+  if (records.some((rr) => !rr || typeof rr.data !== "string" || !Number.isInteger(rr.TTL)
+    || rr.TTL < 0 || rr.TTL > 0xffffffff || !Number.isInteger(rr.type) || typeof rr.name !== "string" || !rr.name)) {
+    throw new DnsError(`Invalid DoH ${type} answer`);
+  }
+  const cnameRecords = new Map();
+  for (const rr of records) {
+    if (rr.type !== DNS_TYPE_CODES.CNAME) continue;
+    const owner = trimDot(rr.name).toLowerCase();
+    const target = trimDot(rr.data).toLowerCase();
+    if (!validDnsTarget(target) || (cnameRecords.has(owner) && cnameRecords.get(owner).target !== target)) {
+      throw new DnsError("Invalid DoH CNAME answer");
+    }
+    cnameRecords.set(owner, { target, ttl: rr.TTL });
+  }
+  const aliases = [];
+  const visited = new Set();
+  let canonicalName = trimDot(qname).toLowerCase();
+  while (cnameRecords.has(canonicalName)) {
+    if (visited.has(canonicalName)) throw new DnsError(`DoH ${type} CNAME loop`);
+    visited.add(canonicalName);
+    const alias = cnameRecords.get(canonicalName);
+    aliases.push({ name: canonicalName, ...alias });
+    canonicalName = alias.target;
+  }
+  if (type !== "CNAME" && records.some(rr =>
+    rr.type === DNS_TYPE_CODES[type] && visited.has(trimDot(rr.name).toLowerCase())
+  )) {
+    throw new DnsError("Conflicting data at a CNAME owner");
+  }
+  const answerOwner = type === "CNAME" ? qname.toLowerCase() : canonicalName;
+  const answers = records
+    // A JSON DoH response can include a CNAME chain before the requested
+    // records. Keep only the requested RR type so the API shape stays true.
+    .filter((answer) => answer.type === DNS_TYPE_CODES[type] && trimDot(answer.name).toLowerCase() === answerOwner)
+    .map((a) => simplifyAnswer(type, a));
+  if (data.Status === 3 && answers.length && type !== "CNAME") {
+    throw new DnsError(`Contradictory DoH ${type} NXDOMAIN answer`);
+  }
+  return {
+    status: data.Status,
+    ad: data.AD === true,
+    nxdomain: data.Status === 3,
+    exists: data.Status === 0 || aliases.length > 0,
+    canonicalName,
+    aliases,
+    answers,
+    error: null,
+  };
 }
 
 function createLookupTimeout({ signal, deadline = Infinity } = {}) {
@@ -784,15 +829,13 @@ async function fetchMtaStsPolicy(domain, lookupOptions) {
       };
     }
 
-    // Enforce the size cap up front (Content-Length) and again while streaming,
-    // so a hostile server can never make us buffer an unbounded body in memory
-    // (the previous code read the entire body before checking its size).
-    const lenHeader = res.headers.get("content-length");
-    if (lenHeader && Number(lenHeader) > MAX_BYTES) {
-      await res.body?.cancel();
-      return { found: true, valid: false, reason: "policy too large (> 64KB)", url };
+    let raw;
+    try {
+      raw = await readCapped(res, MAX_BYTES);
+    } catch (error) {
+      if (!(error instanceof InvalidEncodingError)) throw error;
+      return { found: true, valid: false, reason: "invalid UTF-8 in MTA-STS policy", url };
     }
-    const raw = await readCapped(res, MAX_BYTES);
     if (raw === null) {
       return { found: true, valid: false, reason: "policy too large (> 64KB)", url };
     }
@@ -825,7 +868,7 @@ async function fetchMtaStsPolicy(domain, lookupOptions) {
       found: false,
       valid: false,
       reason: err?.name === "TimeoutError" ? "timeout"
-        : err?.name === "AbortError" ? "cancelled" : (err?.message || "fetch error"),
+        : err?.name === "AbortError" ? "cancelled" : "policy fetch or decoding failed",
       url,
     };
   } finally {
@@ -842,8 +885,9 @@ function parseMtaStsPolicy(raw) {
 
   const policy = Object.create(null);
   for (const line of lines) {
-    const match = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,31}):[ \t]*(\S(?:.*\S)?)$/
-      .exec(line.replace(/[ \t]+$/, ""));
+    let end = line.length;
+    while (line[end - 1] === " " || line[end - 1] === "\t") end--;
+    const match = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,31}):[ \t]*([^ \t].*)$/s.exec(line.slice(0, end));
     if (!match || /[\u0000-\u001f\u007f]/.test(match[2])) {
       return { valid: false, reason: "invalid MTA-STS policy field" };
     }
@@ -869,7 +913,7 @@ function parseMtaStsPolicy(raw) {
   }
   if ((policy.mx || []).some((pattern) => {
     const hostname = pattern.startsWith("*.") ? pattern.slice(2) : pattern;
-    return !isValidDomain(hostname) || (pattern.includes("*") && !pattern.startsWith("*."));
+    return !isValidHostname(hostname);
   })) {
     return { valid: false, reason: "invalid MTA-STS mx pattern" };
   }
@@ -887,14 +931,11 @@ function validateMtaStsMx(policy, hosts, error) {
       reason: error ? `MX discovery failed: ${error}` : "no receiving MX hosts were found",
     };
   }
+  const patterns = new Set(policy.mx.map(pattern => pattern.toLowerCase()));
   const matches = hosts.map((host) => {
     const hostname = trimDot(host).toLowerCase();
-    const matched = policy.mx.some((pattern) => {
-      const normalized = trimDot(pattern).toLowerCase();
-      return normalized.startsWith("*.")
-        ? hostname.includes(".") && hostname.slice(hostname.indexOf(".") + 1) === normalized.slice(2)
-        : hostname === normalized;
-    });
+    const dot = hostname.indexOf(".");
+    const matched = patterns.has(hostname) || (dot >= 0 && patterns.has("*" + hostname.slice(dot)));
     return { mx: host, matched };
   });
   const valid = matches.every((host) => host.matched);
@@ -904,13 +945,27 @@ function validateMtaStsMx(policy, hosts, error) {
   };
 }
 
+class InvalidEncodingError extends Error {}
+
 // Reads a response body as UTF-8 text, aborting once `maxBytes` is exceeded so
 // an oversized or hostile response can never be fully buffered into memory.
 // Returns null when the cap is exceeded.
 async function readCapped(res, maxBytes) {
+  if (Number(res.headers.get("content-length")) > maxBytes) {
+    await res.body?.cancel();
+    return null;
+  }
   const reader = res.body?.getReader();
   if (!reader) return "";
-  const chunks = [];
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  function decode(chunk) {
+    try {
+      return decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      throw new InvalidEncodingError();
+    }
+  }
+  let text = "";
   let received = 0;
   try {
     for (;;) {
@@ -921,25 +976,51 @@ async function readCapped(res, maxBytes) {
         await reader.cancel();
         return null;
       }
-      chunks.push(value);
+      text += decode(value);
     }
+    return text + decode();
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
   } finally {
-    reader.releaseLock?.();
+    reader.releaseLock();
   }
-  const buf = new Uint8Array(received);
-  let off = 0;
-  for (const c of chunks) {
-    buf.set(c, off);
-    off += c.byteLength;
+}
+
+function validDnsTarget(name) {
+  // Unlike SMTP hostnames, CNAME targets can contain service labels.
+  return name.length <= 253 && name.split(".").every(label => /^[a-z0-9_-]{1,63}$/i.test(label));
+}
+
+function validIpv4(address) {
+  const parts = address.split(".");
+  return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function validIpv6(address) {
+  if (!/^[\da-f:.]{2,45}$/i.test(address)) return false;
+  try {
+    return new URL("https://[" + address + "]/").hostname.startsWith("[");
+  } catch {
+    return false;
   }
-  return new TextDecoder("utf-8", { fatal: false }).decode(buf);
 }
 
 function simplifyAnswer(type, a) {
+  if ((type === "A" && !validIpv4(a.data)) || (type === "AAAA" && !validIpv6(a.data))
+    || (type === "NS" && !validDnsTarget(trimDot(a.data)))) {
+    throw new DnsError("Invalid DoH " + type + " answer");
+  }
   if (type === "MX") {
-    const m = /^([0-9]+)\s+(.+)$/.exec(a.data);
-    if (!m || Number(m[1]) > 65535 || /\s/.test(m[2])) throw new Error("Invalid DoH MX answer");
-    return { preference: Number(m[1]), exchange: trimDot(m[2]).toLowerCase(), ttl: a.TTL };
+    const m = /^(\d{1,5})[ \t]+(\S+)$/.exec(a.data);
+    if (!m || Number(m[1]) > 65535) throw new DnsError("Invalid DoH MX answer");
+    const exchange = trimDot(m[2]).toLowerCase();
+    const preference = Number(m[1]);
+    const valid = m[2] === "." ? preference === 0 : isValidHostname(exchange);
+    if (!valid) {
+      throw new DnsError("Invalid DoH MX exchange");
+    }
+    return { preference, exchange, ttl: a.TTL };
   }
   if (type === "TLSA") {
     const p = (a.data || "").trim().split(/\s+/);
@@ -965,7 +1046,7 @@ function simplifyAnswer(type, a) {
       ttl: a.TTL,
     };
   }
-  if (type === "TXT") return { data: a.data, ttl: a.TTL };
+  if (type === "TXT") return { data: normalizeTxt(a.data), ttl: a.TTL };
   return { data: trimDot(a.data), ttl: a.TTL };
 }
 
@@ -982,11 +1063,15 @@ function normalizeTxt(txt) {
   if (!txt) return "";
   if (!txt.startsWith('"')) return txt;
   let out = "";
-  const re = /"((?:[^"\\]|\\.)*)"/g;
-  let m;
-  while ((m = re.exec(txt)) !== null) {
-    out += m[1].replace(/\\(\d{3}|.)/g, (_, value) =>
-      value.length === 3 ? String.fromCharCode(Number(value)) : value);
+  const re = /"((?:[^"\\]|\\.)*)"[ \t]*/y;
+  while (re.lastIndex < txt.length) {
+    const m = re.exec(txt);
+    if (!m) throw new DnsError("Invalid DoH TXT quoting");
+    out += m[1].replace(/\\(\d{3}|.)/g, (_, value) => {
+      if (value.length === 1) return value;
+      if (Number(value) > 255) throw new DnsError("Invalid DoH TXT octet");
+      return String.fromCharCode(Number(value));
+    });
   }
   return out;
 }
@@ -996,7 +1081,8 @@ function json(obj, status = 200, extraHeaders) {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": status === 200 ? "public, max-age=60" : "no-store",
+      // Even a 200 can contain transient failures or an uncached MTA-STS policy.
+      "cache-control": "no-store",
       ...corsHeaders(),
       ...securityHeaders(),
       ...extraHeaders,
@@ -1096,9 +1182,10 @@ const HTML = `<!doctype html>
         let url = '/api/dns?name=' + encodeURIComponent(name);
         if (selectors) url += '&selectors=' + encodeURIComponent(selectors);
         const res = await fetch(url, { signal: lookupController.signal });
-        const data = await res.json();
+        const data = await res.json().catch(() => null);
         if (sequence !== lookupSequence) return;
-        if (!res.ok) throw new Error(data.error || 'Unknown error');
+        if (!res.ok) throw new Error(data?.error || 'HTTP ' + res.status);
+        if (!data?.domain) throw new Error('Invalid lookup response');
         render(data);
         lookupStatus.textContent = 'Results for ' + data.domain;
       } catch (err) {
@@ -1163,7 +1250,7 @@ const HTML = `<!doctype html>
         : items;
     }
 
-    function ttl(r) { return ' <span class="muted">(TTL ' + r.ttl + 's)</span>'; }
+    function ttl(r) { return ' <span class="muted">(TTL ' + esc(r.ttl) + 's)</span>'; }
 
     function esc(s){
       return ('' + s).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]); });
@@ -1179,17 +1266,19 @@ const HTML = `<!doctype html>
         || (data.domainExists === undefined && st.ns === 3 && !(data.aliases || []).length);
       const domainNotice = domainMissing
         ? '<div class="notice notice-err rowspan">Domain <code>' + esc(d) + '</code> does not exist (NXDOMAIN).</div>'
-        : st.ns === 3 && (data.aliases || []).length
-          ? '<div class="notice notice-err rowspan">Alias <code>' + esc(d) + '</code> exists, but its target <code>'
-            + esc(data.canonicalName) + '</code> does not exist (NXDOMAIN).</div>'
-          : '';
+        : data.domainExists === null
+          ? '<div class="notice notice-warn rowspan">DNS responses disagree about whether this domain exists.</div>'
+          : (data.aliasTargetMissing ?? (st.ns === 3 && (data.aliases || []).length))
+            ? '<div class="notice notice-err rowspan">Alias <code>' + esc(d) + '</code> exists, but its target <code>'
+              + esc(data.canonicalName) + '</code> does not exist (NXDOMAIN).</div>'
+            : '';
 
       const ns = queryItems(li(data.ns, r => esc(r.data) + ttl(r)), st.ns, errors.ns);
       const a = queryItems(li(data.a, r => esc(r.data) + ttl(r)), st.a, errors.a);
       const aaaa = queryItems(li(data.aaaa, r => esc(r.data) + ttl(r)), st.aaaa, errors.aaaa);
       const mx = queryItems(
         li((data.mx||[]).sort((x,y)=>(x.preference||0)-(y.preference||0)),
-          r => r.preference + ' ' + esc(r.exchange || '.') + ttl(r)),
+          r => esc(r.preference) + ' ' + esc(r.exchange || '.') + ttl(r)),
         st.mx,
         errors.mx
       );
@@ -1204,7 +1293,9 @@ const HTML = `<!doctype html>
         dmarcDetails += dmarcInfo.requestedPolicy != null
           ? '<li>Requested policy: <code>' + esc(dmarcInfo.requestedPolicy)
             + '</code>; effective policy: <code>' + esc(dmarcInfo.effectivePolicy) + '</code></li>'
-          : '<li class="err">No applicable DMARC policy.</li>';
+          : dmarcInfo.valid
+            ? '<li class="err">Effective DMARC policy is uncertain.</li>'
+            : '<li class="err">No applicable DMARC policy.</li>';
         if (dmarcInfo.testing) dmarcDetails += '<li class="muted">Test mode (<code>t=y</code>) is active.</li>';
       }
       (dmarcInfo.warnings || []).forEach(warning => {
@@ -1308,6 +1399,10 @@ const HTML = `<!doctype html>
             ditems += '<li class="err"><strong>' + esc(entry.mx) + '</strong>' + implicitLabel + ' — lookup failed: ' + esc(queryError) + '</li>';
             return;
           }
+          if (entry.tlsa.length && entry.dnssec && entry.mxDnssec === false) {
+            ditems += '<li class="err">DNSSEC authenticates TLSA for <strong>' + esc(entry.mx)
+              + '</strong>, but the mail route is not authenticated.</li>';
+          }
           const dnssecBadge = entry.tlsa.length
             ? (entry.dnssec ? badge(true, 'DNSSEC authenticated', '') : badgeWarn('TLSA not authenticated — untrusted'))
             : '';
@@ -1321,17 +1416,17 @@ const HTML = `<!doctype html>
                 return;
               }
               ditems += '<li><strong>' + esc(entry.mx) + '</strong>' + implicitLabel + ' ' + dnssecBadge + ': '
-                + (TLSA_USAGE[t.usage] || t.usage) + ', '
-                + (TLSA_SEL[t.selector] || t.selector) + ', '
-                + (TLSA_MATCH[t.matchingType] || t.matchingType)
+                + esc(TLSA_USAGE[t.usage] || t.usage) + ', '
+                + esc(TLSA_SEL[t.selector] || t.selector) + ', '
+                + esc(TLSA_MATCH[t.matchingType] || t.matchingType)
                 + '<br><code>' + esc(t.certData) + '</code>'
                 + ttl(t) + '</li>';
             });
           }
         });
         if (data.daneMeta && data.daneMeta.truncated) {
-          ditems = '<li class="muted">TLSA checked for ' + data.daneMeta.checked + ' of '
-            + data.daneMeta.candidates + ' MX hosts (limit ' + data.daneMeta.limit + ').</li>' + ditems;
+          ditems = '<li class="muted">TLSA checked for ' + esc(data.daneMeta.checked) + ' of '
+            + esc(data.daneMeta.candidates) + ' MX hosts (limit ' + esc(data.daneMeta.limit) + ').</li>' + ditems;
         }
         daneHtml = ditems;
       }
@@ -1374,7 +1469,9 @@ const HTML = `<!doctype html>
           : badgeInfo('Not checked');
       const dmarcPolicyDomain = dmarcInfo.policyDomain || d;
       const dmarcBadge = dmarcInfo.found && dmarcInfo.valid === false && !lookupError(st.dmarc, errors.dmarc)
-        ? badgeWarn('Not applicable') : recordBadge(data.dmarc, st.dmarc, errors.dmarc);
+        ? badgeWarn('Not applicable')
+        : !dmarcInfo.found && dmarcInfo.queries?.some(query => query.warning) && !errors.dmarc
+          ? badgeWarn('Invalid') : recordBadge(data.dmarc, st.dmarc, errors.dmarc);
 
       out.innerHTML =
         domainNotice + '<h2 class="section-title">DNS records</h2>' +
