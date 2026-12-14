@@ -282,12 +282,15 @@ function normalizeDomain(raw) {
   }
 }
 
-function isValidDomain(name) {
-  if (!name || name.length > 253) return false;
+function isValidHostname(name) {
+  if (!name || name.length > 253 || validIpv4(name)) return false;
   const label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i;
-  const labels = name.split(".");
-  if (labels.length < 2) return false;
-  return labels.every((l) => label.test(l));
+  return name.split(".").every(part => label.test(part));
+}
+
+// The two-label minimum applies to user input. An MX target can be a TLD.
+function isValidDomain(name) {
+  return isValidHostname(name) && name.includes(".");
 }
 
 // Parses the optional `selectors` query param (comma-separated DKIM selectors).
@@ -910,7 +913,7 @@ function parseMtaStsPolicy(raw) {
   }
   if ((policy.mx || []).some((pattern) => {
     const hostname = pattern.startsWith("*.") ? pattern.slice(2) : pattern;
-    return !isValidDomain(hostname) || (pattern.includes("*") && !pattern.startsWith("*."));
+    return !isValidHostname(hostname);
   })) {
     return { valid: false, reason: "invalid MTA-STS mx pattern" };
   }
@@ -1013,7 +1016,7 @@ function simplifyAnswer(type, a) {
     if (!m || Number(m[1]) > 65535) throw new DnsError("Invalid DoH MX answer");
     const exchange = trimDot(m[2]).toLowerCase();
     const preference = Number(m[1]);
-    const valid = m[2] === "." ? preference === 0 : isValidDomain(exchange) && !validIpv4(exchange);
+    const valid = m[2] === "." ? preference === 0 : isValidHostname(exchange);
     if (!valid) {
       throw new DnsError("Invalid DoH MX exchange");
     }

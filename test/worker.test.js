@@ -1373,3 +1373,24 @@ test("MTA-STS rejects control characters in discovery and invalid UTF-8 in the p
     });
   }
 });
+
+test("single-label MX targets support TLSA and MTA-STS but are not user lookup domains", async () => {
+  const fetchImpl = createFetch({
+    answers: {
+      "example.com|MX": [{ type: 15, TTL: 60, data: "10 AI." }],
+      "_25._tcp.ai|TLSA": [{ type: 52, TTL: 60, data: "3 1 1 " + "ab".repeat(32) }],
+      "_mta-sts.example.com|TXT": [{ type: 16, TTL: 60, data: "v=STSv1; id=one" }],
+    },
+    policy: { body: "version: STSv1\nmode: enforce\nmx: ai\nmax_age: 600\n" },
+  });
+  await withFetch(fetchImpl, async () => {
+    assert.equal((await lookup("ai.")).response.status, 400);
+    assert.equal(fetchImpl.calls.length, 0);
+    const { body } = await lookup();
+    assert.equal(body.errors.mx, null);
+    assert.deepEqual(body.mx, [{ preference: 10, exchange: "ai", ttl: 60 }]);
+    assert.equal(body.dane[0].tlsaBaseDomain, "ai");
+    assert.equal(body.dane[0].tlsa.length, 1);
+    assert.equal(body.mtaStsPolicy.valid, true);
+  });
+});
