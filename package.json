@@ -28,8 +28,8 @@
     "tail": "wrangler tail"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
-    "wrangler": "^4.173.1"
+    "@playwright/test": "^1.66.1",
+    "wrangler": "^4.176.2"
   },
   "engines": {
     "node": "24.x"
