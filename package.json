@@ -49,5 +49,8 @@
     "dane",
     "tlsa",
     "email-security"
-  ]
+  ],
+  "overrides": {
+    "undici@^8.0.0": "8.14.1"
+  }
 }
