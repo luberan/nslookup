@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
@@ -1393,4 +1394,93 @@ test("single-label MX targets support TLSA and MTA-STS but are not user lookup d
     assert.equal(body.dane[0].tlsa.length, 1);
     assert.equal(body.mtaStsPolicy.valid, true);
   });
+});
+
+test("Cloudflare _dc-mx exchanges with underscores are valid MX targets", async () => {
+  const exchange = "_dc-mx.0123456789ab.example.com";
+  await withFetch(createFetch({
+    answers: {
+      "example.com|MX": [
+        { type: 15, TTL: 60, data: "0 mail.example.net." },
+        { type: 15, TTL: 60, data: `20 ${exchange}.` },
+      ],
+      [`_25._tcp.${exchange}|TLSA`]: [{ type: 52, TTL: 60, data: "3 1 1 " + "ab".repeat(32) }],
+      "_mta-sts.example.com|TXT": [{ type: 16, TTL: 60, data: "v=STSv1; id=one" }],
+    },
+    policy: {
+      body: "version: STSv1\nmode: enforce\nmx: mail.example.net\nmx: *.0123456789ab.example.com\nmax_age: 600\n",
+    },
+  }), async () => {
+    const { body } = await lookup();
+    assert.equal(body.errors.mx, null);
+    assert.deepEqual(body.mx.map((record) => record.exchange), ["mail.example.net", exchange]);
+    assert.equal(body.dane[1].tlsa.length, 1);
+    assert.equal(body.mtaStsPolicy.valid, true);
+  });
+});
+
+test("an invalid MX error names the published record and is escaped in the UI", async () => {
+  const ui = await createUi();
+  for (const [data, shown] of [["10 .", "10 ."], ["0 <img>.example.", "0 &lt;img&gt;.example."]]) {
+    await withFetch(createFetch({
+      answers: { "example.com|MX": [{ type: 15, TTL: 60, data }] },
+    }), async () => {
+      const { body } = await lookup();
+      assert.equal(body.errors.mx, `Invalid DoH MX exchange: ${data}`);
+      ui.render(body);
+      assert.ok(ui.out.innerHTML.includes(`Invalid DoH MX exchange: ${shown}`));
+    });
+  }
+});
+
+test("escaped TXT octets decode as UTF-8 even when split across strings", async () => {
+  for (const [data, expected] of [
+    ['"v=spf1 -all \\197\\153"', "v=spf1 -all \u0159"],
+    ['"v=spf1 -all \\197" "\\153"', "v=spf1 -all \u0159"],
+    ['"v=spf1 -all \\255"', "v=spf1 -all \u00ff"],
+    ['"v=spf1 -all \u0159"', "v=spf1 -all \u0159"],
+  ]) {
+    await withFetch(createFetch({
+      answers: { "example.com|TXT": [{ type: 16, TTL: 60, data }] },
+    }), async () => {
+      const { body } = await lookup();
+      assert.deepEqual(body.spf, [expected], data);
+    });
+  }
+});
+
+test("a no-break space is not DMARC whitespace and cannot activate a policy", async () => {
+  for (const [data, policy] of [
+    ['"v=DMARC1;\\160p=reject"', null],
+    ['"v=DMARC1;\\194\\160p=reject"', null],
+    ['"v=DMARC1; p=reject\\194\\160"', null],
+    ['"v=DMARC1; p=\\194\\160reject"', null],
+    ['"v=DMARC1;\\009 p = reject \\013\\010"', "reject"],
+    ['"v=DMARC1; p=\\013\\010 reject"', "reject"],
+  ]) {
+    await withFetch(createFetch({
+      answers: { "_dmarc.example.com|TXT": [{ type: 16, TTL: 60, data }] },
+    }), async () => {
+      const { body } = await lookup();
+      assert.equal(body.dmarcDiscovery.found, true, data);
+      assert.equal(body.dmarcDiscovery.effectivePolicy, policy, data);
+    });
+  }
+});
+
+test("MTA-STS rejects a policy that starts with a byte order mark", async () => {
+  await withFetch(createFetch({
+    answers: { "_mta-sts.example.com|TXT": [{ type: 16, TTL: 60, data: "v=STSv1; id=one" }] },
+    policy: { body: "\ufeffversion: STSv1\nmode: none\nmax_age: 0\n" },
+  }), async () => {
+    const { body } = await lookup();
+    assert.equal(body.mtaStsPolicy.found, true);
+    assert.equal(body.mtaStsPolicy.valid, false);
+    assert.equal(body.mtaStsPolicy.reason, "invalid MTA-STS policy field");
+  });
+});
+
+test("user-supplied policy hosts never bypass the edge of the Worker's own zone", () => {
+  const config = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  assert.match(config, /^compatibility_flags = \[.*"global_fetch_strictly_public".*\]$/m);
 });

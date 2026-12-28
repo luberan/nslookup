@@ -282,10 +282,15 @@ function normalizeDomain(raw) {
   }
 }
 
-function isValidHostname(name) {
+function isValidHostname(name, label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i) {
   if (!name || name.length > 253 || validIpv4(name)) return false;
-  const label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i;
   return name.split(".").every(part => label.test(part));
+}
+
+// Cloudflare publishes `_dc-mx.<hash>.<domain>` exchanges for proxied mail
+// hosts, so a published MX target can contain underscores.
+function isValidMxExchange(name) {
+  return isValidHostname(name, /^(?!-)[a-z0-9_-]{1,63}(?<!-)$/i);
 }
 
 // The two-label minimum applies to user input. An MX target can be a TLD.
@@ -329,20 +334,31 @@ function hasDmarcVersion(record) {
   return /^[vV][ \t]*=[ \t]*DMARC1[ \t]*$/.test(first);
 }
 
+// String.trim() also strips non-ASCII spaces. A pasted no-break space is not
+// DMARC whitespace, so it must keep invalidating the tag it is attached to.
+function trimAscii(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && " \t\r\n".includes(value[start])) start++;
+  while (end > start && " \t\r\n".includes(value[end - 1])) end--;
+  return value.slice(start, end);
+}
+
 function parseDmarcRecord(record) {
   const fields = record.split(";");
   const warnings = [];
   const tags = Object.create(null);
-  for (const field of fields) {
-    if (!field.trim()) continue;
-    const match = /^([A-Za-z]+)[ \t]*=[ \t]*(.*)$/s.exec(field.trim());
+  for (const rawField of fields) {
+    const field = trimAscii(rawField);
+    if (!field) continue;
+    const match = /^([A-Za-z]+)[ \t]*=[ \t]*(.*)$/s.exec(field);
     if (!match) {
       warnings.push("ignored malformed DMARC field");
       continue;
     }
     const key = match[1].toLowerCase();
     if (!["v", "p", "sp", "np", "psd", "t", "adkim", "aspf", "rua", "ruf", "fo"].includes(key)) continue;
-    const value = match[2].trim();
+    const value = trimAscii(match[2]);
     // Keep invalid policy values for the reporting-only fallback below.
     if (!/^[\x20-\x3A\x3C-\x7E]+$/.test(value) && !["p", "sp", "np"].includes(key)) {
       warnings.push(`ignored malformed ${key} tag`);
@@ -957,7 +973,8 @@ async function readCapped(res, maxBytes) {
   }
   const reader = res.body?.getReader();
   if (!reader) return "";
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  // Keep a byte order mark: neither JSON nor the MTA-STS grammar allows one.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   function decode(chunk) {
     try {
       return decoder.decode(chunk, { stream: chunk !== undefined });
@@ -1016,9 +1033,9 @@ function simplifyAnswer(type, a) {
     if (!m || Number(m[1]) > 65535) throw new DnsError("Invalid DoH MX answer");
     const exchange = trimDot(m[2]).toLowerCase();
     const preference = Number(m[1]);
-    const valid = m[2] === "." ? preference === 0 : isValidHostname(exchange);
+    const valid = m[2] === "." ? preference === 0 : isValidMxExchange(exchange);
     if (!valid) {
-      throw new DnsError("Invalid DoH MX exchange");
+      throw new DnsError(`Invalid DoH MX exchange: ${a.data}`);
     }
     return { preference, exchange, ttl: a.TTL };
   }
@@ -1057,8 +1074,8 @@ function trimDot(s) {
 // Normalizes DoH TXT data:
 // DoH JSON returns a multi-string TXT as a sequence of quoted strings
 // separated by spaces, e.g. `"v=spf1 ..." "include:_spf.example.com ~all"`.
-// They may contain escaped characters (\" and \\). If the input contains
-// no quotes, return it unchanged (some resolvers return plain text).
+// They may contain escaped characters (\" and \\) and \DDD octets. If the input
+// contains no quotes, return it unchanged (some resolvers return plain text).
 function normalizeTxt(txt) {
   if (!txt) return "";
   if (!txt.startsWith('"')) return txt;
@@ -1073,7 +1090,19 @@ function normalizeTxt(txt) {
       return String.fromCharCode(Number(value));
     });
   }
-  return out;
+  return decodeUtf8Octets(out);
+}
+
+// Escaped octets usually spell UTF-8 text, possibly split across strings.
+// Leave any other data as one character per octet.
+function decodeUtf8Octets(text) {
+  if (!/[\x80-\xff]/.test(text) || /[^\x00-\xff]/.test(text)) return text;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(Uint8Array.from(text, (char) => char.charCodeAt(0)));
+  } catch {
+    return text;
+  }
 }
 
 function json(obj, status = 200, extraHeaders) {
