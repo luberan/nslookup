@@ -1258,6 +1258,8 @@ test("invalid addresses and MX exchanges never generate mail destinations", asyn
     ["AAAA", 28, "2001:::1"], ["AAAA", 28, "192.0.2.1"],
     ["MX", 15, "5 ."], ["MX", 15, "0 mail..example."], ["MX", 15, "1 192.0.2.1."],
     ["MX", 15, "10 mail.example.com/path"], ["MX", 15, "0 -bad.example."],
+    ["MX", 15, "10 mail_.example.net."], ["MX", 15, "10 mail._dc-mx.example.net."],
+    ["MX", 15, "10 _dc-mx.bad_label.example.net."], ["MX", 15, "10 _dc-mx."],
   ]) {
     const fetchImpl = createFetch({ answers: {
       ["example.com|" + type]: [{ type: code, data, TTL: 60 }],
@@ -1439,6 +1441,11 @@ test("escaped TXT octets decode as UTF-8 even when split across strings", async 
     ['"v=spf1 -all \\197" "\\153"', "v=spf1 -all \u0159"],
     ['"v=spf1 -all \\255"', "v=spf1 -all \u00ff"],
     ['"v=spf1 -all \u0159"', "v=spf1 -all \u0159"],
+    // Only escaped octets are bytes; literal characters are already decoded.
+    ['"v=spf1 -all \u00c3\u00a9"', "v=spf1 -all \u00c3\u00a9"],
+    ['"v=spf1 -all \u0159 \\195\\169"', "v=spf1 -all \u0159 \u00e9"],
+    ['"v=spf1 -all \\255 \\195\\169"', "v=spf1 -all \u00ff \u00e9"],
+    ['"v=spf1 -all \\"\\\\010\\""', 'v=spf1 -all "\\010"'],
   ]) {
     await withFetch(createFetch({
       answers: { "example.com|TXT": [{ type: 16, TTL: 60, data }] },
@@ -1449,14 +1456,16 @@ test("escaped TXT octets decode as UTF-8 even when split across strings", async 
   }
 });
 
-test("a no-break space is not DMARC whitespace and cannot activate a policy", async () => {
+test("only spaces and tabs are DMARC whitespace, so other characters cannot activate a policy", async () => {
   for (const [data, policy] of [
     ['"v=DMARC1;\\160p=reject"', null],
     ['"v=DMARC1;\\194\\160p=reject"', null],
     ['"v=DMARC1; p=reject\\194\\160"', null],
     ['"v=DMARC1; p=\\194\\160reject"', null],
-    ['"v=DMARC1;\\009 p = reject \\013\\010"', "reject"],
-    ['"v=DMARC1; p=\\013\\010 reject"', "reject"],
+    ['"v=DMARC1; p=reject\\013\\010"', null],
+    ['"v=DMARC1; p=\\013\\010 reject"', null],
+    ['"v=DMARC1;\\010p=reject"', null],
+    ['"v=DMARC1;\\009 p =\\009reject \\009"', "reject"],
   ]) {
     await withFetch(createFetch({
       answers: { "_dmarc.example.com|TXT": [{ type: 16, TTL: 60, data }] },
