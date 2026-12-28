@@ -186,6 +186,7 @@ JavaScript Detections bootstrap. The only external script path allowed is
 - `redirect: "manual"` — redirects are reported but never followed (RFC 8461 §3.3; prevents redirect-based SSRF to an arbitrary target)
 - Strict `Content-Type: text/plain`, version, mode, `max_age` and MX-pattern validation
 - `cache: "no-store"` — RFC 8461 forbids HTTP caching by policy clients
+- The `global_fetch_strictly_public` compatibility flag in `wrangler.toml` sends requests for hostnames in the Worker's own zone through the public Cloudflare edge instead of directly to the origin
 
 ### Production rate limiting
 

@@ -11,7 +11,10 @@
 name = "nslookup"
 main = "worker.js"
 compatibility_date = "2025-01-01"
-compatibility_flags = ["enable_request_signal"]
+# global_fetch_strictly_public: the MTA-STS policy host comes from user input.
+# Without it, a hostname in this Worker's own zone would be fetched directly
+# from the origin, bypassing Cloudflare security settings and other Workers.
+compatibility_flags = ["enable_request_signal", "global_fetch_strictly_public"]
 
 # Keep production and preview workers.dev URLs disabled on every deployment.
 # Custom domains and routes can be configured below or in the dashboard.
