@@ -282,15 +282,16 @@ function normalizeDomain(raw) {
   }
 }
 
-function isValidHostname(name, label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i) {
+function isValidHostname(name) {
   if (!name || name.length > 253 || validIpv4(name)) return false;
+  const label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/i;
   return name.split(".").every(part => label.test(part));
 }
 
 // Cloudflare publishes `_dc-mx.<hash>.<domain>` exchanges for proxied mail
-// hosts, so a published MX target can contain underscores.
+// hosts. Underscores are not valid anywhere else in an SMTP hostname.
 function isValidMxExchange(name) {
-  return isValidHostname(name, /^(?!-)[a-z0-9_-]{1,63}(?<!-)$/i);
+  return name.length <= 253 && isValidHostname(name.replace(/^_dc-mx\./, ""));
 }
 
 // The two-label minimum applies to user input. An MX target can be a TLD.
@@ -334,13 +335,13 @@ function hasDmarcVersion(record) {
   return /^[vV][ \t]*=[ \t]*DMARC1[ \t]*$/.test(first);
 }
 
-// String.trim() also strips non-ASCII spaces. A pasted no-break space is not
-// DMARC whitespace, so it must keep invalidating the tag it is attached to.
-function trimAscii(value) {
+// RFC 9989 allows only spaces and tabs around DMARC tags. String.trim() would
+// also strip line breaks and no-break spaces, hiding a malformed tag.
+function trimWsp(value) {
   let start = 0;
   let end = value.length;
-  while (start < end && " \t\r\n".includes(value[start])) start++;
-  while (end > start && " \t\r\n".includes(value[end - 1])) end--;
+  while (start < end && " \t".includes(value[start])) start++;
+  while (end > start && " \t".includes(value[end - 1])) end--;
   return value.slice(start, end);
 }
 
@@ -349,7 +350,7 @@ function parseDmarcRecord(record) {
   const warnings = [];
   const tags = Object.create(null);
   for (const rawField of fields) {
-    const field = trimAscii(rawField);
+    const field = trimWsp(rawField);
     if (!field) continue;
     const match = /^([A-Za-z]+)[ \t]*=[ \t]*(.*)$/s.exec(field);
     if (!match) {
@@ -358,7 +359,7 @@ function parseDmarcRecord(record) {
     }
     const key = match[1].toLowerCase();
     if (!["v", "p", "sp", "np", "psd", "t", "adkim", "aspf", "rua", "ruf", "fo"].includes(key)) continue;
-    const value = trimAscii(match[2]);
+    const value = trimWsp(match[2]);
     // Keep invalid policy values for the reporting-only fallback below.
     if (!/^[\x20-\x3A\x3C-\x7E]+$/.test(value) && !["p", "sp", "np"].includes(key)) {
       warnings.push(`ignored malformed ${key} tag`);
@@ -1080,28 +1081,37 @@ function normalizeTxt(txt) {
   if (!txt) return "";
   if (!txt.startsWith('"')) return txt;
   let out = "";
+  let octets = [];
+  const flushOctets = () => {
+    if (octets.length) out += decodeOctets(octets);
+    octets = [];
+  };
   const re = /"((?:[^"\\]|\\.)*)"[ \t]*/y;
   while (re.lastIndex < txt.length) {
     const m = re.exec(txt);
     if (!m) throw new DnsError("Invalid DoH TXT quoting");
-    out += m[1].replace(/\\(\d{3}|.)/g, (_, value) => {
-      if (value.length === 1) return value;
-      if (Number(value) > 255) throw new DnsError("Invalid DoH TXT octet");
-      return String.fromCharCode(Number(value));
-    });
+    for (const [text, octet, escaped] of m[1].matchAll(/\\(\d{3})|\\(.)|[^\\]+/g)) {
+      if (octet !== undefined) {
+        if (Number(octet) > 255) throw new DnsError("Invalid DoH TXT octet");
+        octets.push(Number(octet));
+        continue;
+      }
+      flushOctets();
+      out += escaped ?? text;
+    }
+    // Keep the run open: a UTF-8 character can span two adjacent strings.
   }
-  return decodeUtf8Octets(out);
+  flushOctets();
+  return out;
 }
 
-// Escaped octets usually spell UTF-8 text, possibly split across strings.
-// Leave any other data as one character per octet.
-function decodeUtf8Octets(text) {
-  if (!/[\x80-\xff]/.test(text) || /[^\x00-\xff]/.test(text)) return text;
+// A run of \DDD octets usually spells UTF-8 text. Otherwise show one character
+// per octet.
+function decodeOctets(octets) {
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-      .decode(Uint8Array.from(text, (char) => char.charCodeAt(0)));
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(octets));
   } catch {
-    return text;
+    return octets.map((octet) => String.fromCharCode(octet)).join("");
   }
 }
 
